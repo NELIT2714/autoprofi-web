@@ -105,11 +105,17 @@
                       <span class="w-full truncate font-[IBM_Plex_Mono] text-[0.625rem] text-[#555851]">{{ p.file.name }}</span>
                     </div>
                   }
-                  @if (p.state === 'processing') {
+
+                  @if (p.state === 'processing' || p.state === 'uploading') {
                     <div class="absolute inset-0 flex items-center justify-center bg-white/50" aria-hidden="true">
                       <div class="size-5 animate-spin rounded-full border-2 border-[#171816]/20 border-t-[#ff503a]"></div>
                     </div>
                   }
+
+                  @if (p.state === 'failed') {
+                    <div class="absolute inset-x-0 bottom-0 bg-[#ff503a] px-1 py-0.5 text-center text-[0.625rem] font-semibold text-[#171816]">!</div>
+                  }
+
                   <button type="button" (click)="removePhoto(p)" [attr.aria-label]="t().valuation.remove"
                           class="absolute top-1.5 right-1.5 flex size-6 cursor-pointer items-center justify-center bg-[#171816] text-white transition-colors duration-200 hover:bg-[#ff503a] hover:text-[#171816]">
                     <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -131,11 +137,7 @@
 
           <button type="submit" [disabled]="status() === 'sending'"
                   class="group flex h-13 w-full cursor-pointer items-center justify-between gap-x-8 bg-[#FF503A] px-5 font-semibold text-[#171816] transition-colors duration-200 hover:bg-white disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto sm:shrink-0">
-            <span>
-              {{ status() === 'sending'
-              ? t().valuation.sending + (progress() > 0 && progress() < 100 ? ' ' + progress() + '%' : '')
-              : t().valuation.submit }}
-            </span>
+            <span>{{ status() === 'sending' ? t().valuation.sending : t().valuation.submit }}</span>
             <svg class="transition-transform duration-200 group-hover:translate-x-1 group-hover:-translate-y-0.5" width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg">
               <path d="M1 13L13 1M13 13V1H1" stroke-width="1.8" stroke="currentColor" />
             </svg>

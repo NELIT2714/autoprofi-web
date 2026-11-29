@@ -1,6 +1,7 @@
 import { Component, computed, DestroyRef, inject, PLATFORM_ID, signal } from '@angular/core';
 import { isPlatformBrowser } from '@angular/common';
-import { HttpClient, HttpEventType } from '@angular/common/http';
+import { HttpClient } from '@angular/common/http';
+import { firstValueFrom } from 'rxjs';
 import { I18n } from '../../core/i18n/i18n';
 import { API_URL } from '../../core/app';
 
@@ -8,7 +9,8 @@ interface Photo {
   id: number;
   file: File;
   thumbUrl: string | null;
-  state: 'processing' | 'ready';
+  state: 'processing' | 'uploading' | 'ready' | 'failed';
+  key: string | null;
 }
 
 interface WorkerResult {
@@ -16,11 +18,19 @@ interface WorkerResult {
   thumb: Blob | null;
 }
 
+interface Presigned {
+  key: string;
+  url: string;
+}
+
 type PhotoError = 'type' | 'size' | 'count';
 
 const MAX_PHOTOS = 15;
 const MAX_SIZE = 20 * 1024 * 1024;
 const WORKERS = 2;
+const UPLOAD_CONCURRENCY = 4;
+const PRESIGN_DELAY = 80;
+const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
 
 @Component({
   selector: 'app-valuation',
@@ -39,6 +49,11 @@ export class Valuation {
   private workers: Worker[] = [];
   private idle: Worker[] = [];
 
+  private pendingUpload: number[] = [];
+  private presignTimer: ReturnType<typeof setTimeout> | null = null;
+  private uploadQueue: { id: number; target: Presigned }[] = [];
+  private uploading = 0;
+
   protected name = signal('');
   protected car = signal('');
   protected message = signal('');
@@ -48,7 +63,6 @@ export class Valuation {
   protected photoError = signal<PhotoError | null>(null);
   protected dragging = signal(false);
   protected submitted = signal(false);
-  protected progress = signal(0);
   protected status = signal<'idle' | 'sending' | 'success' | 'error'>('idle');
 
   protected phoneDisplay = computed(() => {
@@ -59,6 +73,9 @@ export class Valuation {
   constructor() {
     inject(DestroyRef).onDestroy(() => {
       this.queue = [];
+      this.pendingUpload = [];
+      this.uploadQueue = [];
+      if (this.presignTimer) clearTimeout(this.presignTimer);
       this.workers.forEach((w) => w.terminate());
       this.workers = [];
       this.idle = [];
@@ -95,6 +112,8 @@ export class Valuation {
 
   protected removePhoto(photo: Photo) {
     this.queue = this.queue.filter((p) => p.id !== photo.id);
+    this.pendingUpload = this.pendingUpload.filter((id) => id !== photo.id);
+    this.uploadQueue = this.uploadQueue.filter((u) => u.id !== photo.id);
     if (photo.thumbUrl) URL.revokeObjectURL(photo.thumbUrl);
     this.photos.update((list) => list.filter((p) => p.id !== photo.id));
     this.photoError.set(null);
@@ -107,9 +126,18 @@ export class Valuation {
     if (!this.name().trim() || !this.car().trim() || this.phoneDigits().length !== 9) return;
     if (this.status() === 'sending') return;
 
-    this.progress.set(0);
     this.status.set('sending');
+
+    // повторяем загрузку тех фото, что упали
+    const failed = this.photos().filter((p) => p.state === 'failed');
+    failed.forEach((p) => this.patch(p.id, { state: 'uploading' }));
+    failed.forEach((p) => this.queueForUpload(p.id));
     await this.whenIdle();
+
+    if (this.photos().some((p) => p.state !== 'ready' || !p.key)) {
+      this.status.set('error');
+      return;
+    }
 
     const body = new FormData();
     body.append('name', this.name().trim());
@@ -117,25 +145,19 @@ export class Valuation {
     body.append('car', this.car().trim());
     if (this.message().trim()) body.append('message', this.message().trim());
     if (this.website()) body.append('website', this.website());
-    this.photos().forEach((p) => body.append('photos', p.file));
+    this.photos().forEach((p) => body.append('photoKeys', p.key!));
 
-    this.http
-      .post(`${API_URL}/v1/leads`, body, { reportProgress: true, observe: 'events' })
-      .subscribe({
-        next: (e) => {
-          if (e.type === HttpEventType.UploadProgress && e.total) {
-            this.progress.set(Math.round((e.loaded / e.total) * 100));
-          } else if (e.type === HttpEventType.Response) {
-            this.status.set('success');
-            this.reset();
-          }
-        },
-        error: () => this.status.set('error'),
-      });
+    this.http.post(`${API_URL}/v1/leads`, body).subscribe({
+      next: () => {
+        this.status.set('success');
+        this.reset();
+      },
+      error: () => this.status.set('error'),
+    });
   }
 
   private async whenIdle() {
-    while (this.photos().some((p) => p.state === 'processing')) {
+    while (this.photos().some((p) => p.state === 'processing' || p.state === 'uploading')) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }
@@ -146,6 +168,11 @@ export class Valuation {
 
   private isImage(file: File) {
     return file.type.startsWith('image/') || this.isHeic(file);
+  }
+
+  private contentType(file: File) {
+    if (this.isHeic(file)) return file.type === 'image/heif' ? 'image/heif' : 'image/heic';
+    return ALLOWED_TYPES.includes(file.type) ? file.type : 'image/jpeg';
   }
 
   private addFiles(files: File[]) {
@@ -165,20 +192,22 @@ export class Valuation {
         this.photoError.set('count');
         break;
       }
-      added.push({ id: this.nextId++, file, thumbUrl: null, state: 'processing' });
+      added.push({ id: this.nextId++, file, thumbUrl: null, state: 'processing', key: null });
     }
 
     if (!added.length) return;
     this.photos.update((list) => [...list, ...added]);
 
     if (!this.initWorkers()) {
-      // воркеры недоступны — отправляем оригиналы как есть
+      // воркеры недоступны, грузим оригиналы как есть
       added.forEach((p) => this.finish(p, { file: p.file, thumb: null }));
       return;
     }
     this.queue.push(...added);
     this.pump();
   }
+
+  // ---------- сжатие в воркерах ----------
 
   private initWorkers(): boolean {
     if (this.workers.length) return true;
@@ -222,11 +251,70 @@ export class Valuation {
     if (!this.photos().some((p) => p.id === photo.id)) return;
 
     const thumbUrl = result.thumb ? URL.createObjectURL(result.thumb) : null;
-    this.photos.update((list) =>
-      list.map((p) =>
-        p.id === photo.id ? { ...p, file: result.file, thumbUrl, state: 'ready' } : p,
-      ),
-    );
+    this.patch(photo.id, { file: result.file, thumbUrl, state: 'uploading' });
+    this.queueForUpload(photo.id);
+  }
+
+  // ---------- загрузка в R2 ----------
+
+  private queueForUpload(id: number) {
+    this.pendingUpload.push(id);
+    // собираем фото, закончившие сжатие почти одновременно, в один запрос ссылок
+    if (!this.presignTimer) {
+      this.presignTimer = setTimeout(() => this.flushPresign(), PRESIGN_DELAY);
+    }
+  }
+
+  private async flushPresign() {
+    this.presignTimer = null;
+    const ids = this.pendingUpload.splice(0);
+    const batch = ids
+      .map((id) => this.photos().find((p) => p.id === id))
+      .filter((p): p is Photo => !!p);
+    if (!batch.length) return;
+
+    try {
+      const targets = await firstValueFrom(
+        this.http.post<Presigned[]>(`${API_URL}/v1/photos/presign`, {
+          contentTypes: batch.map((p) => this.contentType(p.file)),
+        }),
+      );
+      batch.forEach((p, i) => this.uploadQueue.push({ id: p.id, target: targets[i] }));
+      this.pumpUpload();
+    } catch {
+      batch.forEach((p) => this.patch(p.id, { state: 'failed' }));
+    }
+  }
+
+  private pumpUpload() {
+    while (this.uploading < UPLOAD_CONCURRENCY && this.uploadQueue.length) {
+      const { id, target } = this.uploadQueue.shift()!;
+      const photo = this.photos().find((p) => p.id === id);
+      if (!photo) continue; // удалили, пока ждала очередь
+      this.uploading++;
+      this.uploadOne(photo, target).finally(() => {
+        this.uploading--;
+        this.pumpUpload();
+      });
+    }
+  }
+
+  private async uploadOne(photo: Photo, target: Presigned) {
+    try {
+      const res = await fetch(target.url, {
+        method: 'PUT',
+        body: photo.file,
+        headers: { 'Content-Type': this.contentType(photo.file) },
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      this.patch(photo.id, { key: target.key, state: 'ready' });
+    } catch {
+      this.patch(photo.id, { state: 'failed' });
+    }
+  }
+
+  private patch(id: number, changes: Partial<Photo>) {
+    this.photos.update((list) => list.map((p) => (p.id === id ? { ...p, ...changes } : p)));
   }
 
   private revokeAll() {
@@ -235,6 +323,8 @@ export class Valuation {
 
   private reset() {
     this.queue = [];
+    this.pendingUpload = [];
+    this.uploadQueue = [];
     this.revokeAll();
     this.name.set('');
     this.car.set('');
