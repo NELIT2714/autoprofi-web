@@ -40,6 +40,7 @@ const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'i
 export class Valuation {
   protected t = inject(I18n).t;
   private http = inject(HttpClient);
+  private apiUrl = inject(API_URL);
   private isBrowser = isPlatformBrowser(inject(PLATFORM_ID));
 
   protected readonly maxPhotos = MAX_PHOTOS;
@@ -147,7 +148,7 @@ export class Valuation {
     if (this.website()) body.append('website', this.website());
     this.photos().forEach((p) => body.append('photoKeys', p.key!));
 
-    this.http.post(`${API_URL}/v1/leads`, body).subscribe({
+    this.http.post(`${this.apiUrl}/v1/leads`, body).subscribe({
       next: () => {
         this.status.set('success');
         this.reset();
@@ -275,7 +276,7 @@ export class Valuation {
 
     try {
       const targets = await firstValueFrom(
-        this.http.post<Presigned[]>(`${API_URL}/v1/photos/presign`, {
+        this.http.post<Presigned[]>(`${this.apiUrl}/v1/photos/presign`, {
           contentTypes: batch.map((p) => this.contentType(p.file)),
         }),
       );
